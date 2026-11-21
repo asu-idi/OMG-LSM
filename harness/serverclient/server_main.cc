@@ -724,6 +724,7 @@ static void OwnDelta(const MigGroup& g, bool owned) {   // SETOWN: copy-on-write
 // visible to ownership-filtered reads. [own-before-add 2026-10-10] OP_MIG_PREPARE is now the first
 // wire op of every mechanism, so Retained() is true for the group before its first byte arrives --
 // the dst's register call schedules LOCAL compactions (GSN-bearing inputs) through this filter.
+// [OMG design] Shard-mixed SSTs (docs/DESIGN.md §3): every compaction of this instance drops the keys it does not own.
 class OwnershipFilter : public rocksdb::CompactionFilter {
  public:
   const char* Name() const override { return "OwnershipFilter"; }
@@ -1009,7 +1010,7 @@ static bool MigCachePushSrcArenaFree() { return MigCachePushSrcGet() != MIG_PS_A
 // block carries "seconds since its last reference" in the source cache (wire v7; the engine's
 // per-entry last-reference time) and the destination asks only for the blocks that would survive in
 // its own LRU -- evicting, oldest-referenced first, only entries referenced before the block
-// (InsertForCacheWarmupByRecency) -- with no density, no rate, no window and no prior. The user's
+// (InsertForCacheWarmupByRecency) -- with no density, no rate, no window and no prior. The
 // flow: the source sends its pools' summary (bytes, oldest, newest), the destination decides how far
 // into its own lists to evict. Same transport constraints as file / block.
 enum MigCacheSelect { MIG_SEL_OFF = 0, MIG_SEL_FILE = 1, MIG_SEL_BLOCK = 2, MIG_SEL_AGE = 3 };
@@ -7808,6 +7809,7 @@ struct BlockCacheWarmupJob {
 // single global worker and three sequential relinks (s0 -> s1, s2, s3): the s2
 // and s3 streams started 20 s and 30 s after their own cutovers, behind the s1
 // stream, and arrived 91% / 97% duplicate -- zero effect.
+// [OMG design] Async Cache Transfer Engine (docs/DESIGN.md §5): the block-cache transfer runs here, off the migration path.
 class BlockCacheWarmupDispatcher {
  public:
   explicit BlockCacheWarmupDispatcher(size_t max_pending)
@@ -8128,6 +8130,7 @@ struct TableCacheWarmupJob {
   bool sel_valid = false;
 };
 
+// [OMG design] Async Cache Transfer Engine (docs/DESIGN.md §5): the SST-metadata (table-cache) transfer.
 class TableCacheWarmupDispatcher {
  public:
   TableCacheWarmupDispatcher(size_t max_pending, size_t max_pending_bytes)
@@ -10798,6 +10801,8 @@ static void RelinkDeferredReleaseArm(rocksdb::DB* db) {
 // [rename fix 2026-10-11] `coord_fd` = the coordinator's OP_MIG_EXPORT control conn (HandleConn's
 // cfd, -1 = unknown): rename mode looks at it right before the batch RPC (CoordinatorGone) and
 // returns false with nothing registered when the coordinator is gone (st=1 to a dead peer).
+// [OMG design] Source side of an OMG migration (docs/DESIGN.md §2): step ② (memtable copy + SST list with levels),
+// step ⑥ (UnregisterFilesInPlace) and step ⑦ (release via the obsolete-file purge); queues the async cache transfer.
 static bool ExportRelink(rocksdb::DB *db, int dfd, const MigGroup &g,
                          uint64_t gsn_base, uint64_t gsn_window_lo,
                          const std::string& dhost,
@@ -12348,6 +12353,8 @@ struct SstPipeDst {
   }
 };
 
+// [OMG design] Request and migration-op dispatch of one LSM-KVS instance. Destination-side handlers of the Integration
+// Module: OP_MIG_GETSEQ_RELINK (version window), OP_MIG_RELINK_REG_BATCH3 (steps ③④), OP_MIG_MEMTABLE_BLOCK (memtable copy).
 static void HandleConn(int cfd, rocksdb::DB* db) {
   rocksdb::WriteOptions wo;
   wo.disableWAL = !g_ft_wal;  // [ft] --wal=1 logs every Put; default: WAL on HDFS = per-Put HDFS append = brutally slow

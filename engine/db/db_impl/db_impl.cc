@@ -5725,6 +5725,8 @@ Status DBImpl::RegisterExternalFileInPlace(ColumnFamilyHandle* column_family,
 // its HDFS open is skipped (the relink src already knows them). Builds each
 // FileMetaData exactly like the single RegisterExternalFileInPlace above, then
 // commits them together.
+// [OMG design] Integration Module, steps ③④ (docs/DESIGN.md §4): own the transferred SSTs at the Ownership Module, then
+// add them in place at their source levels with per-file version numbers, in one MANIFEST write.
 Status DBImpl::RegisterExternalFilesInPlace(
     ColumnFamilyHandle* column_family,
     const std::vector<ExternalFileForRegister>& files,
@@ -6975,6 +6977,7 @@ Status DBImpl::UnregisterFileInPlace(ColumnFamilyHandle* column_family, int leve
 // rename-mode source asserts skipped_busy == 0 through it (a skipped file there
 // is a MANIFEST entry whose path the destination has already renamed away).
 // Logic and the stderr line below are unchanged.
+// [OMG design] Step ⑥ at the source (docs/DESIGN.md §2): remove the shard's SSTs from this MANIFEST; the purge releases them (⑦).
 Status DBImpl::UnregisterFilesInPlace(
     ColumnFamilyHandle* column_family,
     const std::vector<std::pair<int, uint64_t>>& level_and_file,

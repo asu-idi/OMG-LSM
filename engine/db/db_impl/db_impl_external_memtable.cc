@@ -217,6 +217,7 @@ Status ValidateBlockFull(const ExternalMemTableBlock& b,
 
 }  // namespace
 
+// [OMG design] Integration Module (docs/DESIGN.md §4): install the transferred memtable copy as an immutable memtable.
 Status DBImpl::InstallExternalMemTable(ColumnFamilyHandle* column_family,
                                        ExternalMemTableBlock&& block) {
   if (column_family == nullptr) {

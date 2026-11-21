@@ -354,6 +354,7 @@ static void Abort(ftlog::Record& r, const char* why) {
   WriteState(r, ftlog::State::Aborted);
 }
 
+// [OMG design] Migration Module with the migration log (docs/DESIGN.md §2, §6): steps ①–⑦, commit record, undo/redo.
 static void RunMigration(uint64_t lo, uint64_t hi, int src, int dst) {
   ftlog::Record r;
   r.id = ftlog::Record::MakeId(NowMs(), src, dst, lo, hi);

@@ -407,6 +407,8 @@ grpc::Status Release(const std::string& path, uint32_t shard, compactionservice:
 }
 }  // namespace legacy_cp
 
+// [OMG design] Ownership Module (docs/DESIGN.md §3): own = NotifyCreate[Batch] / NotifyLink[Batch] / PrepareReferences,
+// release = RequestDelete; only this service deletes SST files, once their reference count is zero (RunStorageGC).
 class StorageImpl final : public compactionservice::StorageService::Service {
  public:
   grpc::Status NotifyCreate(grpc::ServerContext*, const compactionservice::FileRef* request,

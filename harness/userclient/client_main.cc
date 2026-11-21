@@ -3004,6 +3004,7 @@ int main(int argc, char** argv) {
   // [multi-mig] one migration of [P_LO,P_HI) -> shard P_DST at at_s seconds into the RUN. The legacy
   // single-migration call is run_migration(mig_lo, mig_hi, mig_dst, mig_at_s) — identical behavior.
   bool migration_aborted = false;  // do not replay an aborted buffer into another plan entry
+  // [OMG design] Migration Module (docs/DESIGN.md §2): one migration, steps ①–⑦ (stop-and-go or live).
   auto run_migration = [&](uint64_t P_LO, uint64_t P_HI, int P_DST, double at_s) {
     std::this_thread::sleep_until(start + duration_cast<steady_clock::duration>(duration<double>(at_s)));
     if (steady_clock::now() >= deadline) return;

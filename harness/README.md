@@ -1,7 +1,8 @@
 # Harness
 
-The shard servers, the client and migration coordinator, and the experiment driver. Setup and usage:
-[../docs/SETUP.md](../docs/SETUP.md) and [../docs/EXPERIMENTS.md](../docs/EXPERIMENTS.md).
+The shard servers, the client and migration coordinator, and the experiment driver. How the design maps to these
+files: [../docs/DESIGN.md](../docs/DESIGN.md); setup and usage: [../docs/SETUP.md](../docs/SETUP.md) and
+[../docs/EXPERIMENTS.md](../docs/EXPERIMENTS.md).
 
 | path | what |
 |---|---|

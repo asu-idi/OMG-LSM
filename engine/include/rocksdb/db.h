@@ -154,6 +154,8 @@ using TablePropertiesCollection =
 // src already knows them from GetColumnFamilyMetaData, so the dst skips a
 // per-file HDFS open). Otherwise the bounds/size are read from the file
 // (fallback, matches RegisterExternalFileInPlace).
+// [OMG design] One transferred SST for the Integration Module: its path on shared storage, its level at the source and
+// its new version number (docs/DESIGN.md §4).
 struct ExternalFileForRegister {
   std::string
       external_file;  // absolute path to the existing SST (referenced in place)

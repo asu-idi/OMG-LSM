@@ -40,6 +40,7 @@ struct MigGroup {
 // snapshot: separate snapshots can observe old ownership and a newly released
 // import pin, incorrectly deleting a key even when SetOwned(true) precedes
 // EndImport().
+// [OMG design] The key ranges this instance owns, plus import pins for ranges arriving by migration (docs/DESIGN.md §3).
 class MigrationOwnership {
  public:
   MigrationOwnership() : snapshot_(std::make_shared<const Snapshot>()) {}
