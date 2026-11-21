@@ -1,0 +1,44 @@
+syntax = "proto3";
+package ownershipbench;
+
+// Standalone, memory-only experiment. This is not the deployed StorageService.
+service OwnershipBench {
+  rpc ApplyBatch(MutationBatch) returns (BatchReply);
+  // Take snapshots only while the workload is quiescent.
+  rpc Inspect(InspectRequest) returns (InspectReply);
+}
+enum Action { ACTION_UNSPECIFIED = 0; REGISTER = 1; UNREGISTER = 2; }
+message Mutation { string path = 1; uint32 owner = 2; Action action = 3; }
+message MutationBatch { repeated Mutation mutations = 1; }
+message BatchReply {
+  uint64 applied = 1;
+  uint64 duplicates = 2;
+  uint64 missing = 3;
+  uint64 invalid = 4;
+  uint64 lock_wait_ns = 5;
+  uint64 lock_hold_ns = 6;
+  uint64 handler_ns = 7;
+}
+message InspectRequest { repeated string paths = 1; }
+message FileState { string path = 1; repeated uint32 owners = 2; }
+message InspectReply {
+  uint64 files = 1;
+  uint64 refs = 2;
+  uint64 batches = 3;
+  uint64 mutations = 4;
+  uint64 registered = 5;
+  uint64 unregistered = 6;
+  uint64 duplicates = 7;
+  uint64 missing = 8;
+  uint64 invalid = 9;
+  uint64 lock_wait_ns = 10;
+  uint64 lock_hold_ns = 11;
+  uint64 handler_ns = 12;
+  uint64 rss_kb = 13;
+  double user_cpu_s = 14;
+  double system_cpu_s = 15;
+  string mode = 16;
+  uint32 partitions = 17;
+  repeated FileState states = 18;
+  uint64 gc_decisions = 19;
+}

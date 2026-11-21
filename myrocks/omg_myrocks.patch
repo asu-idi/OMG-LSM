@@ -1,0 +1,1402 @@
+diff --git a/sql/mysqld.cc b/sql/mysqld.cc
+index 01574cc566b..624c8df676c 100644
+--- a/sql/mysqld.cc
++++ b/sql/mysqld.cc
+@@ -7605,6 +7605,43 @@ class Plugin_and_data_dir_option_parser final {
+   bool valid_;
+ };
+ 
++
++// [myrocks-hdfs 2026-10-18] MYSQLD_JVM_PRESTART=<libhdfs .so>: create the libhdfs JVM now, on
++// the main thread, before any plugin is dlopen-ed. A storage engine whose static initializer
++// creates the JVM inside dlopen() deadlocks on the dynamic-loader lock (HotSpot's helper threads
++// need dlsym()). Opt-in; nothing changes when the variable is unset. Also reads
++// MYSQLD_JVM_PRESTART_NN / MYSQLD_JVM_PRESTART_PORT (name node, default "default" / builder default).
++#include <dlfcn.h>
++static void jvm_prestart_for_plugins() {
++  const char *lib = getenv("MYSQLD_JVM_PRESTART");
++  if (lib == nullptr || *lib == '\0') return;
++  const char *nn = getenv("MYSQLD_JVM_PRESTART_NN");
++  const char *ps = getenv("MYSQLD_JVM_PRESTART_PORT");
++  void *h = dlopen(lib, RTLD_NOW | RTLD_GLOBAL);
++  if (h == nullptr) {
++    fprintf(stderr, "[jvm-prestart] dlopen(%s) failed: %s\n", lib, dlerror());
++    return;
++  }
++  using new_builder_t = void *(*)();
++  using set_nn_t = void (*)(void *, const char *);
++  using set_port_t = void (*)(void *, uint16_t);
++  using connect_t = void *(*)(void *);
++  auto nb = reinterpret_cast<new_builder_t>(dlsym(h, "hdfsNewBuilder"));
++  auto snn = reinterpret_cast<set_nn_t>(dlsym(h, "hdfsBuilderSetNameNode"));
++  auto sp = reinterpret_cast<set_port_t>(dlsym(h, "hdfsBuilderSetNameNodePort"));
++  auto cn = reinterpret_cast<connect_t>(dlsym(h, "hdfsBuilderConnect"));
++  if (nb == nullptr || snn == nullptr || sp == nullptr || cn == nullptr) {
++    fprintf(stderr, "[jvm-prestart] %s lacks the hdfsBuilder API\n", lib);
++    return;
++  }
++  void *b = nb();
++  snn(b, (nn != nullptr && *nn != '\0') ? nn : "default");
++  if (ps != nullptr && *ps != '\0') sp(b, static_cast<uint16_t>(atoi(ps)));
++  void *fs = cn(b);  // creates the JVM on this thread; the handle lives as long as the process
++  fprintf(stderr, "[jvm-prestart] %s nn=%s port=%s -> %s\n", lib, nn ? nn : "default",
++          ps ? ps : "-", fs != nullptr ? "connected, JVM up" : "connect FAILED (continuing)");
++}
++
+ #ifdef _WIN32
+ int win_main(int argc, char **argv)
+ #else
+@@ -8217,6 +8254,7 @@ int mysqld_main(int argc, char **argv)
+   /* Determine default TCP port and unix socket name */
+   set_ports();
+ 
++  jvm_prestart_for_plugins();  // [myrocks-hdfs] before plugin dlopen, see the function
+   if (init_server_components()) unireg_abort(MYSQLD_ABORT_EXIT);
+ 
+   if (!server_id_supplied)
+diff --git a/storage/rocksdb/CMakeLists.txt b/storage/rocksdb/CMakeLists.txt
+index 0a1c47fb043..be1a689df16 100644
+--- a/storage/rocksdb/CMakeLists.txt
++++ b/storage/rocksdb/CMakeLists.txt
+@@ -311,6 +311,7 @@ SET(ROCKSDB_SE_SOURCES
+   rdb_iterator.cc rdb_iterator.h
+   rdb_sst_partitioner_factory.h
+   rdb_cf_options.cc rdb_cf_options.h
++  rdb_migagent.cc rdb_migagent.h migagent_api.h
+   rdb_cf_manager.cc rdb_cf_manager.h
+   rdb_converter.cc rdb_converter.h
+   properties_collector.cc properties_collector.h
+@@ -342,6 +343,13 @@ IF(NOT CMAKE_SYSTEM_NAME MATCHES "Darwin")
+   SET(rocksdb_static_libs ${rocksdb_static_libs} "-lrt")
+ ENDIF()
+ 
++# [external RocksDB 2026-10-18] with HAVE_EXTERNAL_ROCKSDB the engine is linked from
++# ROCKSDB_LIB_PATH and ROCKSDB_LIB_SOURCES is empty; CMake refuses a target without
++# sources, so rocksdb_sources gets one empty translation unit.
++IF(HAVE_EXTERNAL_ROCKSDB AND NOT ROCKSDB_LIB_SOURCES AND NOT PLUGIN_SOURCES)
++  FILE(WRITE ${CMAKE_CURRENT_BINARY_DIR}/external_rocksdb_dummy.cc "// RocksDB comes from ROCKSDB_LIB_PATH\n")
++  SET(ROCKSDB_LIB_SOURCES ${CMAKE_CURRENT_BINARY_DIR}/external_rocksdb_dummy.cc)
++ENDIF()
+ ADD_LIBRARY(rocksdb_sources ${ROCKSDB_LIB_SOURCES} ${PLUGIN_SOURCES})
+ TARGET_LINK_LIBRARIES(rocksdb_sources ${rocksdb_static_libs})
+ 
+diff --git a/storage/rocksdb/ha_rocksdb.cc b/storage/rocksdb/ha_rocksdb.cc
+index ca857fa9bd5..52fc3cac206 100644
+--- a/storage/rocksdb/ha_rocksdb.cc
++++ b/storage/rocksdb/ha_rocksdb.cc
+@@ -89,6 +89,7 @@
+ #include "./rdb_cf_manager.h"
+ #include "./rdb_cf_options.h"
+ #include "./rdb_converter.h"
++#include "./rdb_migagent.h"  // [migagent 2026-10-20] in-process migration agent (libmigagent.so)
+ #include "./rdb_datadic.h"
+ #include "./rdb_i_s.h"
+ #include "./rdb_index_merge.h"
+@@ -771,6 +772,11 @@ bool rocksdb_disable_instant_ddl = false;
+ bool rocksdb_column_default_value_as_expression = true;
+ bool rocksdb_enable_tmp_table = false;
+ bool rocksdb_enable_delete_range_for_drop_index = false;
++// [migagent 2026-10-21] rocksdb_no_wal: no WAL write or sync anywhere (see the sysvar below)
++bool rocksdb_no_wal = false;
++// [migagent 2026-10-22] rocksdb_index_aligned_sst: cut every compaction output at index-id
++// boundaries from the first compaction on, not only while the agent runs (see the sysvar below)
++bool rocksdb_index_aligned_sst = false;
+ unsigned long long rocksdb_converter_record_cached_length = 0;
+ 
+ static std::atomic<uint64_t> rocksdb_row_lock_deadlocks(0);
+@@ -2318,6 +2324,50 @@ static MYSQL_SYSVAR_STR(fs_uri, rocksdb_fs_uri,
+                         PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+                         "Custom filesystem URI", nullptr, nullptr, nullptr);
+ 
++// [migagent 2026-10-20] In-process shard-migration agent (rdb_migagent.cc):
++// mysqld dlopen()s libmigagent.so after the DB is open and the agent serves
++// the migration coordinator's wire protocol on migagent_addr:migagent_port.
++// Everything is off (nothing loaded, no listener, compaction filter untouched)
++// unless rocksdb_migagent_port > 0.
++static unsigned int rocksdb_migagent_port = 0;
++static char *rocksdb_migagent_lib = nullptr;
++static char *rocksdb_migagent_addr = nullptr;
++static unsigned int rocksdb_migagent_shard_id = 0;
++static char *rocksdb_migagent_log = nullptr;
++
++static MYSQL_SYSVAR_UINT(migagent_port, rocksdb_migagent_port,
++                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                         "Port of the in-process migration agent (0 = disabled)",
++                         nullptr, nullptr, 0, 0, 65535, 0);
++
++static MYSQL_SYSVAR_STR(migagent_lib, rocksdb_migagent_lib,
++                        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                        "Path of libmigagent.so", nullptr, nullptr, "");
++
++static MYSQL_SYSVAR_STR(migagent_addr, rocksdb_migagent_addr,
++                        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                        "Listen address of the migration agent", nullptr,
++                        nullptr, "0.0.0.0");
++
++static MYSQL_SYSVAR_UINT(migagent_shard_id, rocksdb_migagent_shard_id,
++                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                         "Logical shard id of this node as the migration "
++                         "coordinator numbers it",
++                         nullptr, nullptr, 0, 0, 65535, 0);
++
++static MYSQL_SYSVAR_STR(migagent_log, rocksdb_migagent_log,
++                        PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                        "Agent log file (empty = mysqld error log)", nullptr,
++                        nullptr, "");
++
++// [migagent 2026-10-20] host logger handed to the agent: its 0/1/2 levels onto
++// the plugin error log.
++static void rdb_migagent_log_cb(int level, const char *msg) {
++  LogPluginErrMsg(level >= 2 ? ERROR_LEVEL
++                             : (level == 1 ? WARNING_LEVEL : INFORMATION_LEVEL),
++                  0, "%s", msg);   // the agent's and the glue's lines carry their own [migagent] tag
++}
++
+ static MYSQL_SYSVAR_UINT(
+     table_stats_sampling_pct, rocksdb_table_stats_sampling_pct,
+     PLUGIN_VAR_RQCMDARG,
+@@ -2500,6 +2550,36 @@ static MYSQL_SYSVAR_BOOL(enable_delete_range_for_drop_index,
+                          "Enable drop table/index by delete range", nullptr,
+                          nullptr, false);
+ 
++// [migagent 2026-10-21] Never write or sync the WAL: transactions, the data
++// dictionary and the drop-index range deletes all write with disableWAL, and
++// the background thread does not FlushWAL. Why: with the WAL on disaggregated
++// storage (HDFS, replication 1) the per-second FlushWAL(sync) of an otherwise
++// empty WAL stream -- rocksdb_write_disable_wal=ON already kept data out of it
++// -- aborted mysqld ("WAL Sync error ... aborting on BG write error") whenever
++// the HDFS write pipeline broke (a stalled, swapping destination; a slow
++// DataNode). Durability = memtable flush at a clean shutdown, the same as
++// serverclient's disableWAL. Read-only: set in my.cnf.
++// [migagent 2026-10-22] Index-aligned compaction outputs ALWAYS. The partitioner that
++// Rdb_sst_partitioner_factory returns while the migration agent runs (847f6c8) left a
++// hole: compactions that start between DB::Open and the agent's start -- the L0 files
++// of the previous shutdown's flush are often enough to trigger one -- use the stock
++// bulk-load partitioner and produce one file spanning many tenants; relink then aborts
++// with "straddling L1+ file" (lock-OMG cell 2026-10-22 00:31 MST, all three tenants).
++// ON = cut at every index id in every compaction regardless of the agent. Read-only.
++static MYSQL_SYSVAR_BOOL(index_aligned_sst, rocksdb_index_aligned_sst,
++                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                         "Cut every compaction output file at index-id "
++                         "boundaries (a file never holds two indexes); the "
++                         "migration agent enables the same cut while it runs",
++                         nullptr, nullptr, false);
++
++static MYSQL_SYSVAR_BOOL(no_wal, rocksdb_no_wal,
++                         PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
++                         "Never write or sync the RocksDB WAL (all writes "
++                         "disableWAL, no background FlushWAL); durability "
++                         "only through memtable flush at a clean shutdown",
++                         nullptr, nullptr, false);
++
+ static MYSQL_SYSVAR_BOOL(alter_table_comment_inplace,
+                          rocksdb_alter_table_comment_inplace,
+                          PLUGIN_VAR_RQCMDARG,
+@@ -2638,6 +2718,8 @@ static struct SYS_VAR *rocksdb_system_variables[] = {
+     MYSQL_SYSVAR(flush_log_at_trx_commit),
+     MYSQL_SYSVAR(write_disable_wal),
+     MYSQL_SYSVAR(write_disable_wal_save),
++    MYSQL_SYSVAR(no_wal),
++    MYSQL_SYSVAR(index_aligned_sst),
+     MYSQL_SYSVAR(write_ignore_missing_column_families),
+     MYSQL_SYSVAR(protection_bytes_per_key),
+ 
+@@ -2679,6 +2761,11 @@ static struct SYS_VAR *rocksdb_system_variables[] = {
+     MYSQL_SYSVAR(print_snapshot_conflict_queries),
+ 
+     MYSQL_SYSVAR(datadir),
++    MYSQL_SYSVAR(migagent_port),  // [migagent 2026-10-20]
++    MYSQL_SYSVAR(migagent_lib),
++    MYSQL_SYSVAR(migagent_addr),
++    MYSQL_SYSVAR(migagent_shard_id),
++    MYSQL_SYSVAR(migagent_log),
+     MYSQL_SYSVAR(fs_uri),
+     MYSQL_SYSVAR(create_checkpoint),
+     MYSQL_SYSVAR(create_temporary_checkpoint),
+@@ -4219,6 +4306,12 @@ class Rdb_transaction_impl : public Rdb_transaction {
+       return false;
+     }
+ 
++    // [migagent 2026-10-21] rocksdb_no_wal: a two-phase prepare is a WAL-only
++    // write (RocksDB forces disableWAL=false for it) and it ran for every
++    // statement that touches RocksDB together with InnoDB's data dictionary
++    // (ANALYZE TABLE: 49 WAL bytes each). With no WAL there is nothing to
++    // prepare: the commit is one disableWAL write (CommitWithoutPrepare).
++    if (rocksdb_no_wal) return true;
+     s = m_rocksdb_tx->Prepare();
+     if (!s.ok()) {
+       std::string msg = "RocksDB error on COMMIT (Prepare): " + s.ToString();
+@@ -4231,6 +4324,13 @@ class Rdb_transaction_impl : public Rdb_transaction {
+   bool commit_no_binlog() override {
+     bool res = false;
+     rocksdb::Status s;
++    // [migagent fence 2026-10-21] held across the engine commit; refuses a batch that writes a range being moved away
++    Rdb_migagent_commit_gate migagent_gate;
++    if (migagent_gate.refused(*m_rocksdb_tx->GetWriteBatch()->GetWriteBatch())) {
++      my_error(ER_LOCK_DEADLOCK, MYF(0));
++      rollback();
++      return true;
++    }
+ 
+     s = merge_auto_incr_map(m_rocksdb_tx->GetWriteBatch()->GetWriteBatch());
+ #ifndef NDEBUG
+@@ -4454,9 +4554,9 @@ class Rdb_transaction_impl : public Rdb_transaction {
+     write_opts.protection_bytes_per_key =
+         THDVAR(m_thd, protection_bytes_per_key);
+     write_opts.sync = (rocksdb_flush_log_at_trx_commit == FLUSH_LOG_SYNC) &&
+-                      rdb_sync_wal_supported();
++                      rdb_sync_wal_supported() && !rocksdb_no_wal;
+     fix_write_disable_wal_value(m_thd, write_opts.sync);
+-    write_opts.disableWAL = THDVAR(m_thd, write_disable_wal);
++    write_opts.disableWAL = THDVAR(m_thd, write_disable_wal) || rocksdb_no_wal;
+     write_opts.ignore_missing_column_families =
+         THDVAR(m_thd, write_ignore_missing_column_families);
+ 
+@@ -4595,6 +4695,13 @@ class Rdb_writebatch_impl : public Rdb_transaction {
+     rocksdb::Status s;
+     rocksdb::TransactionDBWriteOptimizations optimize;
+     optimize.skip_concurrency_control = true;
++    // [migagent fence 2026-10-21] as in Rdb_transaction_impl::commit_no_binlog
++    Rdb_migagent_commit_gate migagent_gate;
++    if (migagent_gate.refused(*m_batch->GetWriteBatch())) {
++      my_error(ER_LOCK_DEADLOCK, MYF(0));
++      rollback();
++      return true;
++    }
+ 
+     s = merge_auto_incr_map(m_batch->GetWriteBatch());
+     if (!s.ok()) {
+@@ -4740,10 +4847,10 @@ class Rdb_writebatch_impl : public Rdb_transaction {
+   void start_tx() override {
+     reset();
+     write_opts.sync = (rocksdb_flush_log_at_trx_commit == FLUSH_LOG_SYNC) &&
+-                      rdb_sync_wal_supported();
++                      rdb_sync_wal_supported() && !rocksdb_no_wal;
+ 
+     fix_write_disable_wal_value(m_thd, write_opts.sync);
+-    write_opts.disableWAL = THDVAR(m_thd, write_disable_wal);
++    write_opts.disableWAL = THDVAR(m_thd, write_disable_wal) || rocksdb_no_wal;
+     write_opts.ignore_missing_column_families =
+         THDVAR(m_thd, write_ignore_missing_column_families);
+     write_opts.protection_bytes_per_key =
+@@ -5004,6 +5111,7 @@ static bool rocksdb_flush_wal(handlerton *const hton MY_ATTRIBUTE((__unused__)),
+                               bool binlog_group_flush) {
+   DBUG_ENTER("rocksdb_flush_wal");
+   assert(rdb != nullptr);
++  if (rocksdb_no_wal) DBUG_RETURN(false);   // [migagent 2026-10-21] nothing is ever written to the WAL
+ 
+   /**
+     If !binlog_group_flush, we got invoked by FLUSH LOGS or similar.
+@@ -6789,6 +6897,30 @@ static int rocksdb_init_internal(void *const p) {
+   rocksdb_set_max_bottom_pri_background_compactions_internal(
+       rocksdb_max_bottom_pri_background_compactions);
+ 
++  // [migagent 2026-10-20] in-process migration agent (rocksdb_migagent_port >
++  // 0): dlopen libmigagent.so and start it with the open TransactionDB and the
++  // default (data) column family; "__system__" is never handed over. A start
++  // failure fails the plugin init so a misconfigured CN never serves without
++  // its agent. Port 0 (default): rdb_migagent_start is a no-op returning true.
++  {
++    const Rdb_migagent_params migagent_params = {
++        static_cast<rocksdb::DB *>(rdb), rdb->DefaultColumnFamily(),
++        rocksdb_datadir,                 rocksdb_migagent_port,
++        rocksdb_migagent_lib,            rocksdb_migagent_addr,
++        rocksdb_migagent_shard_id,       rocksdb_migagent_log,
++        &rdb_migagent_log_cb};
++    if (!rdb_migagent_start(migagent_params)) {
++      LogPluginErrMsg(ERROR_LEVEL, 0, "migration agent failed to start");
++      DBUG_RETURN(HA_EXIT_FAILURE);
++    }
++    if (rocksdb_migagent_port > 0) {
++      LogPluginErrMsg(INFORMATION_LEVEL, 0,
++                      "migration agent %s listening on %s:%u (shard %u)",
++                      rdb_migagent_version(), rocksdb_migagent_addr,
++                      rocksdb_migagent_port, rocksdb_migagent_shard_id);
++    }
++  }
++
+   DBUG_EXECUTE_IF("rocksdb_init_failure_everything_initialized",
+                   { DBUG_RETURN(HA_EXIT_FAILURE); });
+ 
+@@ -6811,6 +6943,10 @@ static int rocksdb_shutdown(bool minimalShutdown) {
+   Rdb_hton_init_state::Scoped_lock state_lock(*rdb_get_hton_init_state(), true);
+ 
+   if (!minimalShutdown) {
++    // [migagent 2026-10-20] stop the migration agent FIRST: its listener and
++    // in-flight migrations hold the DB, which everything below tears down.
++    rdb_migagent_stop();
++
+     // signal the drop index thread to stop
+     rdb_drop_idx_thread.signal(true);
+ 
+@@ -12303,11 +12439,12 @@ static int delete_range(const std::unordered_set<GL_INDEX_ID> &indices) {
+   rocksdb::TransactionDBWriteOptimizations optimize;
+   optimize.skip_concurrency_control = true;
+   optimize.skip_duplicate_key_check = true;
+-  rocksdb::Status status =
+-      rdb->Write(rocksdb::WriteOptions(), optimize, &batch);
++  rocksdb::WriteOptions range_wo;
++  range_wo.disableWAL = rocksdb_no_wal;   // [migagent 2026-10-21]
++  rocksdb::Status status = rdb->Write(range_wo, optimize, &batch);
+ 
+   if (status.ok()) {
+-    if (!rdb_sync_wal_supported()) {
++    if (!rdb_sync_wal_supported() && !rocksdb_no_wal) {
+       // If we don't support SyncWAL, do a flush at least
+       rdb->FlushWAL(false);
+     }
+@@ -15084,7 +15221,9 @@ void Rdb_background_thread::run() {
+     // InnoDB's behavior. For mode never, the wal file isn't even written,
+     // whereas background writes to the wal file, but issues the syncs in a
+     // background thread.
+-    if (rdb && (rocksdb_flush_log_at_trx_commit != FLUSH_LOG_SYNC) &&
++    // [migagent 2026-10-21] rocksdb_no_wal: nothing is in the WAL, no sync.
++    if (rdb && !rocksdb_no_wal &&
++        (rocksdb_flush_log_at_trx_commit != FLUSH_LOG_SYNC) &&
+         !rocksdb_db_options->allow_mmap_writes) {
+       bool sync = rdb_sync_wal_supported();
+       const rocksdb::Status s = rdb->FlushWAL(sync);
+diff --git a/storage/rocksdb/ha_rocksdb.h b/storage/rocksdb/ha_rocksdb.h
+index 93a4f5dc745..007349ae2bc 100644
+--- a/storage/rocksdb/ha_rocksdb.h
++++ b/storage/rocksdb/ha_rocksdb.h
+@@ -1192,6 +1192,8 @@ extern std::atomic<uint64_t> rocksdb_partial_index_rows_sorted;
+ extern std::atomic<uint64_t> rocksdb_partial_index_rows_materialized;
+ extern bool rocksdb_enable_tmp_table;
+ extern bool rocksdb_enable_delete_range_for_drop_index;
++extern bool rocksdb_no_wal;  // [migagent 2026-10-21] no WAL write or sync anywhere
++extern bool rocksdb_index_aligned_sst;  // [migagent 2026-10-22] index-aligned compaction outputs always
+ extern bool rocksdb_disable_instant_ddl;
+ 
+ extern unsigned long long rocksdb_converter_record_cached_length;
+diff --git a/storage/rocksdb/migagent_api.h b/storage/rocksdb/migagent_api.h
+new file mode 100644
+index 00000000000..bf857786adf
+--- /dev/null
++++ b/storage/rocksdb/migagent_api.h
+@@ -0,0 +1,41 @@
++/* migagent/migagent.h -- [migagent 2026-10-20] C ABI of libmigagent.so: the KV server's migration code
++ * (serverclient/server_main.cc compiled with -DMIGAGENT_LIB) running inside a host process such as mysqld
++ * (MyRocks). The host opens the DB, injects it here, and serves the coordinator's / peer agent's wire ops
++ * on listen_addr:listen_port exactly as serverclient does. Keep this file C: the MyRocks glue carries a
++ * verbatim copy (storage/rocksdb/migagent_api.h); MIGAGENT_ABI_VERSION guards drift.
++ */
++#ifndef MIGAGENT_H
++#define MIGAGENT_H
++#include <stddef.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define MIGAGENT_ABI_VERSION 1
++typedef struct migagent_handle migagent_handle;
++typedef struct migagent_options {
++  int   abi_version;            /* must be MIGAGENT_ABI_VERSION */
++  void* db;                     /* rocksdb::DB* (a TransactionDB = StackableDB); the agent calls GetRootDB() where needed */
++  void* data_cf;                /* rocksdb::ColumnFamilyHandle* of "default"; "__system__" is never touched */
++  const char* db_dir;           /* e.g. "/kg/sql53" (HDFS under the fork's default Env on the lab; POSIX in tests) */
++  const char* listen_addr;      /* this host's data-network address; "0.0.0.0" allowed */
++  int   listen_port;            /* the port the coordinator and the peer agent dial */
++  int   shard_id;               /* logical shard id as the coordinator numbers it */
++  const char* log_path;         /* agent log file; NULL = stderr */
++  void (*log)(void* user, int level, const char* msg);   /* optional host logger (0 info, 1 warn, 2 error); NULL = own log */
++  void (*on_pause)(void* user, const char* lo, size_t lo_len, const char* hi, size_t hi_len);  /* optional */
++  void (*on_resume)(void* user);                                                                 /* optional */
++  void (*on_ownership)(void* user, const char* lo, size_t lo_len, const char* hi, size_t hi_len, int owned); /* optional */
++  void* user;
++} migagent_options;
++/* 0 = ok (listener threads running), else a positive errno-like code; *out is valid only on 0 */
++int  migagent_start(const migagent_options* o, migagent_handle** out);
++/* stop listening, finish or abort in-flight migrations, join threads, free state; does NOT close the DB */
++void migagent_stop(migagent_handle* h);
++/* for the host's compaction filter on the data CF: 0 = keep, 1 = drop (key not owned by this node and not retained
++ * for an incoming PREPAREd range) -- identical semantics to the KV server's OwnershipFilter; must be very cheap */
++int  migagent_key_decision(migagent_handle* h, const char* key, size_t len);
++const char* migagent_version(void);   /* e.g. "migagent 1.0 (<git sha>)" */
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/storage/rocksdb/rdb_compact_filter.h b/storage/rocksdb/rdb_compact_filter.h
+index 6831a9a8eed..e5a59551832 100644
+--- a/storage/rocksdb/rdb_compact_filter.h
++++ b/storage/rocksdb/rdb_compact_filter.h
+@@ -30,6 +30,7 @@
+ /* MyRocks includes */
+ #include "./ha_rocksdb_proto.h"
+ #include "./rdb_datadic.h"
++#include "./rdb_migagent.h"  // [migagent 2026-10-20] per-key ownership decision
+ 
+ namespace myrocks {
+ 
+@@ -59,6 +60,18 @@ class Rdb_compact_filter : public rocksdb::CompactionFilter {
+     gl_index_id.index_id = rdb_netbuf_to_uint32((const uchar *)key.data());
+     assert(gl_index_id.index_id >= 1);
+ 
++    // [migagent 2026-10-20] keys of a range this node no longer owns (moved
++    // away by a shard migration) and does not retain (not PREPAREd incoming)
++    // are dropped by compaction, as the KV server's OwnershipFilter does.
++    // Only the data CF ("default", cf id 0) is asked; "__system__" (cf id != 0,
++    // the data dictionary) is never migrated and never asked. When the agent
++    // is not running rdb_migagent_should_drop is one acquire load == false.
++    if (m_cf_id == 0 /* default = data CF */ &&
++        rdb_migagent_should_drop(key)) {
++      m_num_deleted++;
++      return true;
++    }
++
+     if (gl_index_id != m_prev_index) {
+       m_should_delete = rdb_get_dict_manager()
+                             ->get_dict_manager_selector_const(gl_index_id.cf_id)
+diff --git a/storage/rocksdb/rdb_datadic.cc b/storage/rocksdb/rdb_datadic.cc
+index 60015d12488..c2822513346 100644
+--- a/storage/rocksdb/rdb_datadic.cc
++++ b/storage/rocksdb/rdb_datadic.cc
+@@ -5537,7 +5537,8 @@ int Rdb_dict_manager::commit(rocksdb::WriteBatch *const batch,
+   if (!batch) return HA_ERR_ROCKSDB_COMMIT_FAILED;
+   int res = HA_EXIT_SUCCESS;
+   rocksdb::WriteOptions options;
+-  options.sync = (sync && rdb_sync_wal_supported());
++  options.sync = (sync && rdb_sync_wal_supported() && !rocksdb_no_wal);
++  options.disableWAL = rocksdb_no_wal;  // [migagent 2026-10-21] see rocksdb_no_wal
+   rocksdb::TransactionDBWriteOptimizations optimize;
+   optimize.skip_concurrency_control = true;
+   rocksdb::Status s = m_db->Write(options, optimize, batch);
+@@ -5545,7 +5546,7 @@ int Rdb_dict_manager::commit(rocksdb::WriteBatch *const batch,
+   if (res) {
+     rdb_handle_io_error(s, RDB_IO_ERROR_DICT_COMMIT);
+   }
+-  if (!rdb_sync_wal_supported()) {
++  if (!rdb_sync_wal_supported() && !rocksdb_no_wal) {
+     // If we don't support SyncWAL, do a flush at least
+     m_db->FlushWAL(false);
+   }
+diff --git a/storage/rocksdb/rdb_migagent.cc b/storage/rocksdb/rdb_migagent.cc
+new file mode 100644
+index 00000000000..090b214496f
+--- /dev/null
++++ b/storage/rocksdb/rdb_migagent.cc
+@@ -0,0 +1,410 @@
++/*
++   [migagent 2026-10-20] In-process migration agent glue for MyRocks -- see
++   rdb_migagent.h. Depends only on <dlfcn.h>, <pthread.h>, the C++ library,
++   migagent_api.h and the fork's rocksdb/slice.h + rocksdb/write_batch.h, so it
++   compiles standalone (no MySQL headers); the unit test rdb_migagent_test.cc
++   dlopens a stub library and links the fork's librocksdb (WriteBatch walk).
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; version 2 of the License.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program; if not, write to the Free Software
++   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
++
++#include "./rdb_migagent.h"
++
++#include <dlfcn.h>
++#include <pthread.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <vector>
++
++#include "./migagent_api.h"
++#include "rocksdb/write_batch.h"
++
++namespace myrocks {
++
++namespace {
++
++struct Rdb_migagent_state {
++  void *lib = nullptr;
++  std::atomic<migagent_handle *> handle{nullptr};
++  int (*start)(const migagent_options *, migagent_handle **) = nullptr;
++  void (*stop)(migagent_handle *) = nullptr;
++  int (*decide)(migagent_handle *, const char *, size_t) = nullptr;
++  const char *(*version)(void) = nullptr;
++  // Copies of the option strings: migagent_start reads them during the call
++  // only, but keeping them alive costs nothing and protects a library that
++  // stores the pointers.
++  std::string version_str, addr, datadir, log_path;
++  void (*host_log)(int level, const char *msg) = nullptr;
++};
++
++Rdb_migagent_state g_state;
++// Read by every compaction-filter key (acquire); written by start/stop only.
++std::atomic<bool> g_active{false};
++
++void host_log(int level, const std::string &msg) {
++  const std::string line = "[migagent] " + msg;   // the library's own lines already carry their tag
++  if (g_state.host_log != nullptr) {
++    g_state.host_log(level, line.c_str());
++  } else {
++    fprintf(stderr, "%s\n", line.c_str());
++  }
++}
++
++// migagent_options::log trampoline: the agent's (void* user, level, msg) to
++// the host's (level, msg).
++void log_trampoline(void *user, int level, const char *msg) {
++  auto *st = static_cast<Rdb_migagent_state *>(user);
++  if (st != nullptr && st->host_log != nullptr && msg != nullptr) {
++    st->host_log(level, msg);
++  }
++}
++
++// ---- [migagent fence 2026-10-21] the write fence's state (see Rdb_migagent_commit_gate in the header) ----
++enum Fence_state { FENCE_EXPORTING = 1, FENCE_RESUMED = 2, FENCE_MOVED = 3 };
++struct Fence {
++  std::string lo, hi;        // prefix-8 bounds as the agent encodes them (8-byte big endian)
++  int state = FENCE_EXPORTING;
++  int64_t resumed_ms = 0;    // FENCE_RESUMED: when on_resume came
++  uint64_t refused = 0;      // commits refused on this range
++};
++// An exporting range whose drop never comes (aborted move) lapses this long after the resume. Env
++// MIGAGENT_FENCE_GRACE_MS overrides it (read at rdb_migagent_start; the unit test uses a short one).
++int64_t g_grace_ms = 30000;
++// The gate: a commit holds the shared side across the engine commit, a fence change takes the exclusive side. A
++// pthread rwlock that prefers writers on glibc: with the default (reader-preferring) lock a steady stream of
++// overlapping commits could keep a fence raise waiting indefinitely. Never taken recursively (one per commit).
++class Gate_lock {
++ public:
++  Gate_lock() {
++    pthread_rwlockattr_t a;
++    pthread_rwlockattr_init(&a);
++#if defined(__GLIBC__)
++    pthread_rwlockattr_setkind_np(&a, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
++#endif
++    pthread_rwlock_init(&m_l, &a);
++    pthread_rwlockattr_destroy(&a);
++  }
++  ~Gate_lock() { pthread_rwlock_destroy(&m_l); }
++  Gate_lock(const Gate_lock &) = delete;
++  Gate_lock &operator=(const Gate_lock &) = delete;
++  void lock() { pthread_rwlock_wrlock(&m_l); }
++  void unlock() { pthread_rwlock_unlock(&m_l); }
++  void lock_shared() { pthread_rwlock_rdlock(&m_l); }
++  void unlock_shared() { pthread_rwlock_unlock(&m_l); }
++
++ private:
++  pthread_rwlock_t m_l;
++};
++Gate_lock g_gate;
++std::vector<Fence> g_fences;                  // guarded by g_gate
++std::atomic<int> g_fence_n{0};                // fences present (read under the shared lock)
++
++int64_t mono_ms() {
++  return std::chrono::duration_cast<std::chrono::milliseconds>(
++             std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++std::string key8(const char *k, size_t n) {   // the key's first 8 bytes, zero padded (the agent's prefix-8 rule)
++  std::string b(8, '\0');
++  memcpy(&b[0], k, n < 8 ? n : 8);
++  return b;
++}
++bool fence_live(const Fence &f, int64_t now) {
++  return f.state != FENCE_RESUMED || now - f.resumed_ms < g_grace_ms;
++}
++std::string hex8(const std::string &b) {
++  static const char *d = "0123456789abcdef";
++  std::string o;
++  for (unsigned char c : b) { o += d[c >> 4]; o += d[c & 15]; }
++  return o;
++}
++std::string fence_name(const Fence &f) { return "[" + hex8(f.lo) + "," + hex8(f.hi) + ")"; }
++// under the exclusive lock: drop lapsed RESUMED fences, publish the count
++void fence_gc_locked(int64_t now) {
++  std::vector<Fence> keep;
++  for (const Fence &f : g_fences) {
++    if (fence_live(f, now)) keep.push_back(f);
++    else host_log(1, "write fence " + fence_name(f) + " lapsed: resumed " + std::to_string(g_grace_ms) +
++                         " ms ago without a drop (move aborted) -- writes allowed again (refused " +
++                         std::to_string(f.refused) + ")");
++  }
++  g_fences.swap(keep);
++  g_fence_n.store(static_cast<int>(g_fences.size()), std::memory_order_release);
++}
++Fence *fence_find_locked(const std::string &lo, const std::string &hi) {
++  for (Fence &f : g_fences)
++    if (f.lo == lo && f.hi == hi) return &f;
++  return nullptr;
++}
++
++void on_pause_hook(void *, const char *lo, size_t lo_len, const char *hi, size_t hi_len) {
++  if (lo == nullptr || hi == nullptr) return;   // OP_PAUSE carries no range; SQL is not paused by it
++  const int64_t t0 = mono_ms();
++  std::unique_lock<Gate_lock> lk(g_gate);   // waits for every commit that is inside the gate
++  const int64_t waited = mono_ms() - t0;
++  fence_gc_locked(mono_ms());
++  const std::string l(lo, lo_len), h(hi, hi_len);
++  Fence *f = fence_find_locked(l, h);
++  if (f == nullptr) { g_fences.push_back(Fence{l, h}); f = &g_fences.back(); }
++  f->state = FENCE_EXPORTING;
++  g_fence_n.store(static_cast<int>(g_fences.size()), std::memory_order_release);
++  host_log(1, "write fence " + fence_name(*f) + " raised (export start; in-flight commits drained in " +
++                  std::to_string(waited) + " ms)");
++}
++
++void on_resume_hook(void *) {
++  std::unique_lock<Gate_lock> lk(g_gate);
++  const int64_t now = mono_ms();
++  for (Fence &f : g_fences) {
++    if (f.state == FENCE_EXPORTING) {
++      f.state = FENCE_RESUMED;
++      f.resumed_ms = now;
++      host_log(1, "write fence " + fence_name(f) + " kept after resume, waiting for the drop (refused " +
++                      std::to_string(f.refused) + " so far)");
++    }
++  }
++}
++
++void on_ownership_hook(void *, const char *lo, size_t lo_len, const char *hi, size_t hi_len, int owned) {
++  if (lo == nullptr || hi == nullptr) return;   // hash groups: not used with MyRocks
++  std::unique_lock<Gate_lock> lk(g_gate);
++  fence_gc_locked(mono_ms());
++  const std::string l(lo, lo_len), h(hi, hi_len);
++  if (!owned) {
++    Fence *f = fence_find_locked(l, h);
++    if (f == nullptr) { g_fences.push_back(Fence{l, h}); f = &g_fences.back(); }
++    f->state = FENCE_MOVED;
++    host_log(1, "write fence " + fence_name(*f) + " permanent: range dropped (moved away; refused " +
++                    std::to_string(f->refused) + " so far)");
++  } else {
++    std::vector<Fence> keep;
++    for (const Fence &f : g_fences) {
++      if (f.hi <= l || h <= f.lo) keep.push_back(f);   // no overlap with the range owned again
++      else host_log(1, "write fence " + fence_name(f) + " lifted: range owned here");
++    }
++    g_fences.swap(keep);
++  }
++  g_fence_n.store(static_cast<int>(g_fences.size()), std::memory_order_release);
++}
++
++// Walks a write batch: does any data-CF key fall in a live fence? (called under the shared lock)
++class Fence_check : public rocksdb::WriteBatch::Handler {
++ public:
++  explicit Fence_check(int64_t now) : m_now(now) {}
++  Fence *hit = nullptr;
++  rocksdb::Status PutCF(uint32_t cf, const rocksdb::Slice &k, const rocksdb::Slice &) override { return chk(cf, k); }
++  rocksdb::Status DeleteCF(uint32_t cf, const rocksdb::Slice &k) override { return chk(cf, k); }
++  rocksdb::Status SingleDeleteCF(uint32_t cf, const rocksdb::Slice &k) override { return chk(cf, k); }
++  rocksdb::Status MergeCF(uint32_t cf, const rocksdb::Slice &k, const rocksdb::Slice &) override { return chk(cf, k); }
++  rocksdb::Status PutEntityCF(uint32_t cf, const rocksdb::Slice &k, const rocksdb::Slice &) override {
++    return chk(cf, k);
++  }
++  rocksdb::Status PutBlobIndexCF(uint32_t cf, const rocksdb::Slice &k, const rocksdb::Slice &) override {
++    return chk(cf, k);
++  }
++  rocksdb::Status DeleteRangeCF(uint32_t cf, const rocksdb::Slice &b, const rocksdb::Slice &e) override {
++    if (cf != 0 || hit != nullptr) return rocksdb::Status::OK();
++    // The smallest prefix in [b, e) is key8(b). The largest is key8(e) when e is longer than 8 bytes (keys between
++    // key8(e) and e share that prefix), otherwise the prefixes stay below key8(e).
++    const std::string kb = key8(b.data(), b.size()), ke = key8(e.data(), e.size());
++    const bool e_long = e.size() > 8;
++    for (Fence &f : g_fences)
++      if (fence_live(f, m_now) && kb < f.hi && (e_long ? f.lo <= ke : f.lo < ke)) { hit = &f; break; }
++    return rocksdb::Status::OK();
++  }
++  rocksdb::Status MarkBeginPrepare(bool) override { return rocksdb::Status::OK(); }
++  rocksdb::Status MarkEndPrepare(const rocksdb::Slice &) override { return rocksdb::Status::OK(); }
++  rocksdb::Status MarkNoop(bool) override { return rocksdb::Status::OK(); }
++  rocksdb::Status MarkRollback(const rocksdb::Slice &) override { return rocksdb::Status::OK(); }
++  rocksdb::Status MarkCommit(const rocksdb::Slice &) override { return rocksdb::Status::OK(); }
++  rocksdb::Status MarkCommitWithTimestamp(const rocksdb::Slice &, const rocksdb::Slice &) override {
++    return rocksdb::Status::OK();
++  }
++  bool Continue() override { return hit == nullptr; }   // first hit decides
++
++ private:
++  rocksdb::Status chk(uint32_t cf, const rocksdb::Slice &k) {
++    if (cf != 0 || hit != nullptr) return rocksdb::Status::OK();   // the dictionary CF is never fenced
++    const std::string k8 = key8(k.data(), k.size());
++    for (Fence &f : g_fences)
++      if (fence_live(f, m_now) && f.lo <= k8 && k8 < f.hi) { hit = &f; break; }
++    return rocksdb::Status::OK();
++  }
++  int64_t m_now;
++};
++
++template <typename F>
++bool load_sym(void *lib, const char *name, F *out) {
++  dlerror();  // clear
++  void *p = dlsym(lib, name);
++  const char *err = dlerror();
++  if (p == nullptr || err != nullptr) {
++    host_log(2, std::string("libmigagent: dlsym(") + name + ") failed: " +
++                    (err != nullptr ? err : "null symbol"));
++    return false;
++  }
++  *out = reinterpret_cast<F>(p);
++  return true;
++}
++
++}  // namespace
++
++bool rdb_migagent_start(const Rdb_migagent_params &p) {
++  if (p.port == 0) return true;  // disabled: nothing loaded, nothing to undo
++  g_state.host_log = p.log;
++  if (g_active.load(std::memory_order_acquire)) {
++    host_log(1, "migration agent already running; start ignored");
++    return true;
++  }
++  if (p.lib == nullptr || *p.lib == '\0') {
++    host_log(2, "rocksdb_migagent_port is set but rocksdb_migagent_lib is empty");
++    return false;
++  }
++  if (p.db == nullptr || p.data_cf == nullptr) {
++    host_log(2, "migration agent: DB or data column family handle is null");
++    return false;
++  }
++  if (g_state.lib == nullptr) {
++    // RTLD_LOCAL: the agent's symbols never leak into mysqld's namespace.
++    // RTLD_NOW: an unresolved reference (e.g. a librocksdb.so.7 ABI mismatch)
++    // fails here, at plugin init, not in a migration. The library's own
++    // DT_NEEDED on librocksdb.so.7 binds to the copy mysqld already loaded.
++    g_state.lib = dlopen(p.lib, RTLD_NOW | RTLD_LOCAL);
++    if (g_state.lib == nullptr) {
++      const char *err = dlerror();
++      host_log(2, std::string("dlopen(") + p.lib + ") failed: " +
++                      (err != nullptr ? err : "unknown error"));
++      return false;
++    }
++    if (!load_sym(g_state.lib, "migagent_start", &g_state.start) ||
++        !load_sym(g_state.lib, "migagent_stop", &g_state.stop) ||
++        !load_sym(g_state.lib, "migagent_key_decision", &g_state.decide) ||
++        !load_sym(g_state.lib, "migagent_version", &g_state.version)) {
++      return false;
++    }
++  }
++  const char *ver = g_state.version();
++  g_state.version_str = (ver != nullptr) ? ver : "";
++  if (g_state.version_str.rfind("migagent ", 0) != 0) {
++    host_log(2, "libmigagent: unexpected migagent_version() = '" +
++                    g_state.version_str + "'");
++    return false;
++  }
++  g_state.addr = (p.addr != nullptr && *p.addr != '\0') ? p.addr : "0.0.0.0";
++  g_state.datadir = (p.datadir != nullptr) ? p.datadir : "";
++  g_state.log_path = (p.log_path != nullptr) ? p.log_path : "";
++
++  {   // [migagent fence] a (re)started agent owns every range again: no fence survives a restart of the agent
++    std::unique_lock<Gate_lock> lk(g_gate);
++    g_fences.clear();
++    g_fence_n.store(0, std::memory_order_release);
++    const char *g = getenv("MIGAGENT_FENCE_GRACE_MS");
++    const long v = (g != nullptr) ? strtol(g, nullptr, 10) : 0;
++    g_grace_ms = (v > 0) ? v : 30000;
++  }
++
++  migagent_options o;
++  memset(&o, 0, sizeof(o));
++  o.abi_version = MIGAGENT_ABI_VERSION;  // checked by the library against its own
++  o.db = p.db;
++  o.data_cf = p.data_cf;
++  o.db_dir = g_state.datadir.c_str();
++  o.listen_addr = g_state.addr.c_str();
++  o.listen_port = static_cast<int>(p.port);
++  o.shard_id = static_cast<int>(p.shard_id);
++  // Empty log path = route the agent's lines through the host logger (the
++  // mysqld error log); a path = the agent writes its own file. The library
++  // gives the callback precedence over log_path, so pass the callback only
++  // when no file is wanted (the glue's own messages always use the host log).
++  o.log_path = g_state.log_path.empty() ? nullptr : g_state.log_path.c_str();
++  o.log = (p.log != nullptr && g_state.log_path.empty()) ? &log_trampoline : nullptr;
++  o.on_pause = &on_pause_hook;           // [migagent fence 2026-10-21] the write fence's inputs
++  o.on_resume = &on_resume_hook;
++  o.on_ownership = &on_ownership_hook;
++  o.user = &g_state;
++
++  migagent_handle *h = nullptr;
++  const int rc = g_state.start(&o, &h);
++  if (rc != 0 || h == nullptr) {
++    host_log(2, "migagent_start(" + g_state.addr + ":" + std::to_string(p.port) +
++                    ") failed: rc=" + std::to_string(rc));
++    return false;
++  }
++  g_state.handle.store(h, std::memory_order_release);
++  g_active.store(true, std::memory_order_release);
++  return true;
++}
++
++void rdb_migagent_stop() {
++  // Clear the fast-path flag FIRST so new compaction-filter calls stop asking,
++  // then detach the handle (a filter call that already passed the flag sees a
++  // null handle and answers "keep"), then let migagent_stop join the agent's
++  // threads and free the handle. migagent_key_decision only null-checks its
++  // handle and reads process-wide ownership state that outlives stop.
++  if (!g_active.exchange(false, std::memory_order_acq_rel)) return;
++  migagent_handle *h = g_state.handle.exchange(nullptr, std::memory_order_acq_rel);
++  if (g_state.stop != nullptr && h != nullptr) {
++    g_state.stop(h);
++  }
++  // no dlclose: keep the library mapped (threads unwinding, stable strings)
++}
++
++bool rdb_migagent_should_drop(const rocksdb::Slice &key) {
++  if (!g_active.load(std::memory_order_acquire)) return false;
++  migagent_handle *h = g_state.handle.load(std::memory_order_acquire);
++  if (h == nullptr) return false;
++  return g_state.decide(h, key.data(), key.size()) != 0;
++}
++
++Rdb_migagent_commit_gate::Rdb_migagent_commit_gate() {
++  if (!g_active.load(std::memory_order_acquire)) return;   // agent off: no lock, no check
++  g_gate.lock_shared();
++  m_locked = true;
++}
++
++Rdb_migagent_commit_gate::~Rdb_migagent_commit_gate() {
++  if (m_locked) g_gate.unlock_shared();
++}
++
++bool Rdb_migagent_commit_gate::refused(const rocksdb::WriteBatch &wb) {
++  if (!m_locked || g_fence_n.load(std::memory_order_acquire) == 0) return false;
++  Fence_check chk(mono_ms());
++  const rocksdb::Status s = wb.Iterate(&chk);
++  if (!s.ok()) {   // an unknown record type: let the commit through (the engine validates it) and say so once
++    static std::atomic<bool> warned{false};
++    if (!warned.exchange(true)) host_log(1, "write fence: batch walk failed (" + s.ToString() + "); commit not checked");
++    return false;
++  }
++  if (chk.hit == nullptr) return false;
++  // under the shared lock: a relaxed per-fence counter is enough (only logged)
++  const uint64_t n = __atomic_add_fetch(&chk.hit->refused, 1, __ATOMIC_RELAXED);
++  if (n <= 3 || (n & (n - 1)) == 0)
++    host_log(1, "write fence " + fence_name(*chk.hit) + " refused a commit (" + std::to_string(n) +
++                    " so far): ER_LOCK_DEADLOCK, the client retries at the new owner");
++  return true;
++}
++
++bool rdb_migagent_active() { return g_active.load(std::memory_order_acquire); }
++
++const char *rdb_migagent_version() {
++  return g_active.load(std::memory_order_acquire) ? g_state.version_str.c_str()
++                                                  : "";
++}
++
++}  // namespace myrocks
+diff --git a/storage/rocksdb/rdb_migagent.h b/storage/rocksdb/rdb_migagent.h
+new file mode 100644
+index 00000000000..c701a202793
+--- /dev/null
++++ b/storage/rocksdb/rdb_migagent.h
+@@ -0,0 +1,107 @@
++/*
++   [migagent 2026-10-20] In-process migration agent glue for MyRocks.
++
++   mysqld never links the agent at build time: when rocksdb_migagent_port > 0
++   the glue dlopen()s libmigagent.so (the KV server's migration code,
++   migration_mechansim_exp serverclient/server_main.cc built with
++   -DMIGAGENT_LIB) after the TransactionDB is open, injects the DB and the
++   "default" column family, and starts its listener; the data CF's compaction
++   filter asks it per key whether a key still belongs to this node. Everything
++   is off unless the port is set.
++
++   This header depends ONLY on <string> and rocksdb/slice.h (no MySQL headers)
++   so rdb_migagent.cc compiles standalone:
++     g++ -std=c++17 -I<fork>/include -c rdb_migagent.cc
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License as published by
++   the Free Software Foundation; version 2 of the License.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program; if not, write to the Free Software
++   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA */
++#pragma once
++
++#include <string>
++
++/* RocksDB includes */
++#include "rocksdb/slice.h"
++
++namespace rocksdb {
++class WriteBatch;
++}
++
++namespace myrocks {
++
++struct Rdb_migagent_params {
++  void *db;             // rocksdb::TransactionDB* (passed as rocksdb::DB*)
++  void *data_cf;        // rocksdb::ColumnFamilyHandle* of "default"
++  const char *datadir;  // rocksdb_datadir
++  unsigned port;        // rocksdb_migagent_port; 0 = agent disabled
++  const char *lib;      // rocksdb_migagent_lib: path of libmigagent.so
++  const char *addr;     // rocksdb_migagent_addr: listen address
++  unsigned shard_id;    // rocksdb_migagent_shard_id
++  const char *log_path;  // rocksdb_migagent_log: "" = host logger (mysqld error log)
++  void (*log)(int level, const char *msg);  // host logger supplied by ha_rocksdb.cc
++                                            // (wraps LogPluginErrMsg); 0 info 1 warn 2 error
++};
++
++// Loads the library and starts the agent. Returns true when the agent is
++// running OR when p.port == 0 (disabled, nothing loaded); false = failed to
++// start (only possible when port > 0): the caller fails plugin init.
++bool rdb_migagent_start(const Rdb_migagent_params &p);
++
++// Stops the agent (idempotent). The library stays loaded (no dlclose): the
++// agent's threads and the compaction filter may still be unwinding.
++void rdb_migagent_stop();
++
++// For Rdb_compact_filter on the data CF (cf id 0): true = the agent says drop
++// (the key's range moved away and is not retained for an incoming migration).
++// Always false when the agent is not running. Very cheap: one acquire load
++// plus the agent's immutable-snapshot lookup.
++bool rdb_migagent_should_drop(const rocksdb::Slice &key);
++
++// The loaded library's migagent_version() string, "" when not running.
++const char *rdb_migagent_version();
++
++// [migagent 2026-10-21] true while the agent runs (one acquire load). Rdb_sst_partitioner_factory uses it to cut
++// compaction outputs at every index id: relink hands off whole L1+ files and aborts on one that straddles the moved
++// range, and once writes are compacted (CAB Q23 commit) an uncut output file can span tenants.
++bool rdb_migagent_active();
++
++// [migagent fence 2026-10-21] Commit-time write fence (CAB with Q23=commit; MIGAGENT.md section 6, "must implement before
++// any write workload"). The agent does not see SQL, so the fence lives here and the agent only reports its state through
++// the ABI hooks that were unused until now:
++//   on_pause(lo, hi)        the SOURCE starts exporting [lo, hi) -- called at the start of OP_MIG_EXPORT, before the
++//                           memtable flush / iteration / file listing (OP_PAUSE itself carries no range and is ignored)
++//   on_resume()             the coordinator resumed: an exporting range waits up to 30 s (env MIGAGENT_FENCE_GRACE_MS)
++//                           for its drop; no drop = the move was aborted, the fence lapses
++//   on_ownership(lo,hi,0)   the source dropped [lo, hi): fenced for good (until owned again or the process restarts)
++//   on_ownership(lo,hi,1)   [lo, hi) is owned here (again): any fence on it is lifted
++// A commit whose write batch touches a fenced range of the data CF (column family id 0) is refused: the caller rolls the
++// transaction back and reports ER_LOCK_DEADLOCK (1213, "try restarting transaction"), so the client retries it at the new
++// owner. Atomicity: a commit holds the gate's SHARED side across the engine commit; raising a fence takes the EXCLUSIVE
++// side, so every commit that passed the check is in the memtable before the export flushes or reads it, and no later
++// commit can reach the range. Ranges compare like the agent's: the key's first 8 bytes, zero padded, bytewise.
++// The gate lock prefers writers (glibc), so a raise waits only for the commits already inside. Fences live in the
++// process: (re)starting the agent clears them, and with the agent off the gate takes no lock and checks nothing
++// (bit-identical to stock MyRocks).
++class Rdb_migagent_commit_gate {
++ public:
++  Rdb_migagent_commit_gate();
++  ~Rdb_migagent_commit_gate();
++  Rdb_migagent_commit_gate(const Rdb_migagent_commit_gate &) = delete;
++  Rdb_migagent_commit_gate &operator=(const Rdb_migagent_commit_gate &) = delete;
++  // true = the batch writes a fenced range: the caller must roll back and report ER_LOCK_DEADLOCK
++  bool refused(const rocksdb::WriteBatch &wb);
++
++ private:
++  bool m_locked = false;
++};
++
++}  // namespace myrocks
+diff --git a/storage/rocksdb/rdb_migagent_stub.cc b/storage/rocksdb/rdb_migagent_stub.cc
+new file mode 100644
+index 00000000000..c82d47c5ad2
+--- /dev/null
++++ b/storage/rocksdb/rdb_migagent_stub.cc
+@@ -0,0 +1,44 @@
++// [migagent 2026-10-20] FAKE libmigagent.so implementing migagent_api.h, for rdb_migagent_test.cc only (never built
++// into mysqld). Decision rule: keys starting with 'd' are dropped. [fence 2026-10-21] keeps the host's options so the
++// test can fire the hooks the real agent fires (stub_fire_*: on_pause at EXPORT start, on_resume, on_ownership).
++//   g++ -std=c++17 -fPIC -shared rdb_migagent_stub.cc -o libmigagent_stub.so
++#include <cstdio>
++#include <cstring>
++
++#include "./migagent_api.h"
++
++struct migagent_handle { int started; int starts; };
++static migagent_handle g_stub_handle = {0, 0};
++static migagent_options g_stub_opts;   // the last start's options (hooks + user)
++extern "C" int migagent_start(const migagent_options* o, migagent_handle** out) {
++  if (o == nullptr || out == nullptr || o->abi_version != MIGAGENT_ABI_VERSION || o->db == nullptr ||
++      o->data_cf == nullptr || o->listen_port <= 0 || o->listen_addr == nullptr) return 22;  // EINVAL
++  if (o->log != nullptr) {
++    char line[256];
++    snprintf(line, sizeof(line), "stub agent on %s:%d shard=%d db_dir=%s log_path=%s", o->listen_addr,
++             o->listen_port, o->shard_id, o->db_dir ? o->db_dir : "(null)", o->log_path ? o->log_path : "(host)");
++    o->log(o->user, 0, line);
++  }
++  g_stub_opts = *o;
++  g_stub_handle.started = 1; g_stub_handle.starts++; *out = &g_stub_handle; return 0;
++}
++extern "C" void migagent_stop(migagent_handle* h) { if (h) h->started = 0; }
++extern "C" int migagent_key_decision(migagent_handle* h, const char* key, size_t len) {
++  return (h != nullptr && h->started && len > 0 && key[0] == 'd') ? 1 : 0;
++}
++extern "C" const char* migagent_version(void) { return "migagent stub 1.0"; }
++// test-only entry points: what the host passed at the last start, and the hooks fired with those options
++extern "C" const char* stub_last_log_path(void) { return g_stub_opts.log_path ? g_stub_opts.log_path : ""; }
++extern "C" int stub_last_has_log_callback(void) { return g_stub_opts.log != nullptr ? 1 : 0; }
++extern "C" int stub_fire_pause(const char* lo, size_t lo_len, const char* hi, size_t hi_len) {
++  if (g_stub_opts.on_pause == nullptr) return 0;
++  g_stub_opts.on_pause(g_stub_opts.user, lo, lo_len, hi, hi_len); return 1;
++}
++extern "C" int stub_fire_resume(void) {
++  if (g_stub_opts.on_resume == nullptr) return 0;
++  g_stub_opts.on_resume(g_stub_opts.user); return 1;
++}
++extern "C" int stub_fire_ownership(const char* lo, size_t lo_len, const char* hi, size_t hi_len, int owned) {
++  if (g_stub_opts.on_ownership == nullptr) return 0;
++  g_stub_opts.on_ownership(g_stub_opts.user, lo, lo_len, hi, hi_len, owned); return 1;
++}
+diff --git a/storage/rocksdb/rdb_migagent_test.cc b/storage/rocksdb/rdb_migagent_test.cc
+new file mode 100644
+index 00000000000..da269ea288d
+--- /dev/null
++++ b/storage/rocksdb/rdb_migagent_test.cc
+@@ -0,0 +1,243 @@
++// [migagent 2026-10-20] Standalone test of the MyRocks migration-agent glue (rdb_migagent.cc) against the
++// stub library rdb_migagent_stub.cc. No MySQL: the fork's headers plus, since the write fence (2026-10-21), the
++// fork's librocksdb for rocksdb::WriteBatch.
++// Build + run: bash rdb_migagent_test.sh <fork include dir> <dir of the fork's librocksdb.so>
++#include <dlfcn.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++
++#include "./rdb_migagent.h"
++#include "rocksdb/comparator.h"
++#include "rocksdb/db.h"
++#include "rocksdb/write_batch.h"
++
++static std::string g_log;
++static std::mutex g_log_mu;   // hooks log from the threads of 6f/6g
++static void test_log(int level, const char* msg) {
++  std::lock_guard<std::mutex> lk(g_log_mu);
++  g_log += std::to_string(level) + ":" + msg + "\n";
++}
++
++static std::atomic<bool> g_thread_fail{false};
++#define CHECK_T(c)                                                                     \
++  do {                                                                                 \
++    if (!(c)) { fprintf(stderr, "CHECK_T FAILED %s:%d: %s\n", __FILE__, __LINE__, #c); g_thread_fail = true; } \
++  } while (0)
++
++#define CHECK(c)                                                                    \
++  do {                                                                              \
++    if (!(c)) {                                                                     \
++      fprintf(stderr, "CHECK FAILED %s:%d: %s\nlog so far:\n%s", __FILE__, __LINE__, \
++              #c, g_log.c_str());                                                   \
++      return 1;                                                                     \
++    }                                                                               \
++  } while (0)
++
++// ---- [fence 2026-10-21] helpers ----
++static std::string be64(uint64_t v) {   // 8-byte big endian, as the agent encodes a range bound (EncKey)
++  std::string b(8, '\0');
++  for (int i = 7; i >= 0; --i) { b[i] = static_cast<char>(v & 0xff); v >>= 8; }
++  return b;
++}
++static std::string ik(uint32_t index_id, const std::string& rest) {   // a MyRocks key: 4-byte index id + key fields
++  std::string b(4, '\0');
++  for (int i = 3; i >= 0; --i) { b[i] = static_cast<char>(index_id & 0xff); index_id >>= 8; }
++  return b + rest;
++}
++class FakeCF : public rocksdb::ColumnFamilyHandle {   // only the id and the comparator are read by WriteBatch::Put
++ public:
++  explicit FakeCF(uint32_t id) : m_id(id), m_name("cf" + std::to_string(id)) {}
++  const std::string& GetName() const override { return m_name; }
++  uint32_t GetID() const override { return m_id; }
++  rocksdb::Status GetDescriptor(rocksdb::ColumnFamilyDescriptor*) override { return rocksdb::Status::NotSupported(); }
++  const rocksdb::Comparator* GetComparator() const override { return rocksdb::BytewiseComparator(); }
++
++ private:
++  uint32_t m_id;
++  std::string m_name;
++};
++static bool refused(const rocksdb::WriteBatch& wb) {   // what commit_no_binlog does
++  myrocks::Rdb_migagent_commit_gate gate;
++  return gate.refused(wb);
++}
++static int64_t now_ms() {
++  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
++      .count();
++}
++static void sleep_ms(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
++
++int main(int argc, char** argv) {
++  if (argc < 2) { fprintf(stderr, "usage: %s <stub libmigagent.so>\n", argv[0]); return 2; }
++  int fake_db = 1, fake_cf = 2;
++  using myrocks::Rdb_migagent_params;
++
++  // 1. port 0 = disabled: start is a no-op success, nothing loaded, the filter never drops.
++  Rdb_migagent_params off = {&fake_db, &fake_cf, "/tmp/sql", 0, argv[1], "127.0.0.1", 0, "", &test_log};
++  CHECK(myrocks::rdb_migagent_start(off));
++  CHECK(!myrocks::rdb_migagent_should_drop(rocksdb::Slice("drop-me")));
++  CHECK(std::string(myrocks::rdb_migagent_version()).empty());
++  myrocks::rdb_migagent_stop();  // idempotent when nothing runs
++
++  // 2. port set but no library path -> failure (plugin init would fail loudly).
++  Rdb_migagent_params nolib = {&fake_db, &fake_cf, "/tmp/sql", 7900, "", "127.0.0.1", 0, "", &test_log};
++  CHECK(!myrocks::rdb_migagent_start(nolib));
++  CHECK(g_log.find("rocksdb_migagent_lib is empty") != std::string::npos);
++
++  // 3. a library that does not exist -> failure with the dlopen error logged.
++  Rdb_migagent_params badlib = {&fake_db, &fake_cf, "/tmp/sql", 7900, "/nonexistent/libmigagent.so",
++                                "127.0.0.1", 0, "", &test_log};
++  CHECK(!myrocks::rdb_migagent_start(badlib));
++  CHECK(g_log.find("dlopen(") != std::string::npos);
++
++  // 4. the stub: start -> version, decision (stub rule: keys starting with 'd' drop), stop -> never drops.
++  Rdb_migagent_params good = {&fake_db, &fake_cf, "/tmp/sql", 7900, argv[1], "127.0.0.1", 1, "", &test_log};
++  CHECK(myrocks::rdb_migagent_start(good));
++  CHECK(std::string(myrocks::rdb_migagent_version()) == "migagent stub 1.0");
++  CHECK(g_log.find("stub agent on 127.0.0.1:7900 shard=1 db_dir=/tmp/sql log_path=(host)") != std::string::npos);
++  CHECK(myrocks::rdb_migagent_should_drop(rocksdb::Slice("d-moved-away")));
++  CHECK(!myrocks::rdb_migagent_should_drop(rocksdb::Slice("k-still-mine")));
++  CHECK(!myrocks::rdb_migagent_should_drop(rocksdb::Slice("")));
++  CHECK(myrocks::rdb_migagent_start(good));  // second start while running: ignored, still true
++  myrocks::rdb_migagent_stop();
++  CHECK(!myrocks::rdb_migagent_should_drop(rocksdb::Slice("d-moved-away")));
++  CHECK(std::string(myrocks::rdb_migagent_version()).empty());
++  myrocks::rdb_migagent_stop();  // idempotent
++
++  // 5. restart after stop reuses the mapped library (no dlclose) and works again; a log path is passed through.
++  Rdb_migagent_params again = {&fake_db, &fake_cf, "/tmp/sql", 7901, argv[1], "0.0.0.0", 0, "/tmp/agent.log",
++                               &test_log};
++  CHECK(myrocks::rdb_migagent_start(again));
++  {   // a390ca4: with a log file the glue passes no callback (the library would prefer it over the file)
++    void* stub0 = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);
++    CHECK(stub0 != nullptr);
++    auto log_path = reinterpret_cast<const char* (*)()>(dlsym(stub0, "stub_last_log_path"));
++    auto has_cb = reinterpret_cast<int (*)()>(dlsym(stub0, "stub_last_has_log_callback"));
++    CHECK(log_path != nullptr && has_cb != nullptr);
++    CHECK(std::string(log_path()) == "/tmp/agent.log");
++    CHECK(has_cb() == 0);
++    CHECK(g_log.find("stub agent on 0.0.0.0:7901") == std::string::npos);   // nothing reached the host logger
++  }
++  CHECK(myrocks::rdb_migagent_should_drop(rocksdb::Slice("dd")));
++  myrocks::rdb_migagent_stop();
++
++  // 6. [fence 2026-10-21] the commit gate, driven through the hooks the agent fires.
++  setenv("MIGAGENT_FENCE_GRACE_MS", "300", 1);   // read at start
++  CHECK(myrocks::rdb_migagent_start(good));
++  void* stub = dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD);   // the object the glue mapped
++  CHECK(stub != nullptr);
++  auto fire_pause = reinterpret_cast<int (*)(const char*, size_t, const char*, size_t)>(dlsym(stub, "stub_fire_pause"));
++  auto fire_resume = reinterpret_cast<int (*)()>(dlsym(stub, "stub_fire_resume"));
++  auto fire_own =
++      reinterpret_cast<int (*)(const char*, size_t, const char*, size_t, int)>(dlsym(stub, "stub_fire_ownership"));
++  CHECK(fire_pause != nullptr && fire_resume != nullptr && fire_own != nullptr);
++  const std::string lo = be64(5ull << 32), hi = be64(7ull << 32);   // index ids 5 and 6, as smoke_mig.sh numbers them
++  FakeCF cf1(1);                                                   // MyRocks' dictionary CF is never fenced
++  rocksdb::WriteBatch in5, in6, del5, mixed, dr_over, dr_long, out4, out7, in_cf1, short_key, dr_below, dr_above;
++  CHECK(in5.Put(ik(5, "row"), "v").ok());
++  CHECK(in6.Put(ik(6, ""), "v").ok());
++  CHECK(del5.Delete(ik(5, "x")).ok());
++  CHECK(mixed.Put(ik(4, "a"), "v").ok() && mixed.Put(&cf1, ik(6, "a"), "v").ok() && mixed.Delete(ik(6, "b")).ok());
++  CHECK(dr_over.DeleteRange(ik(4, ""), ik(5, "x")).ok());                        // [4.., 5x) reaches index 5
++  CHECK(dr_long.DeleteRange(ik(4, ""), be64(5ull << 32) + std::string(1, '\0')).ok());   // includes key 5.00000000
++  CHECK(out4.Put(ik(4, "\xff\xff\xff\xff\xff"), "v").ok());
++  CHECK(out7.Put(ik(7, ""), "v").ok());
++  CHECK(in_cf1.Put(&cf1, ik(5, "row"), "v").ok());
++  CHECK(short_key.Put(std::string(2, '\0'), "v").ok());
++  CHECK(dr_below.DeleteRange(ik(4, ""), be64(5ull << 32)).ok());                 // ends exactly at the fence start
++  CHECK(dr_above.DeleteRange(ik(7, ""), ik(8, "")).ok());                        // starts exactly at the fence end
++  rocksdb::WriteBatch* fenced[] = {&in5, &in6, &del5, &mixed, &dr_over, &dr_long};
++  rocksdb::WriteBatch* free_[] = {&out4, &out7, &in_cf1, &short_key, &dr_below, &dr_above};
++  // 6a. no fence: everything commits
++  for (auto* b : fenced) CHECK(!refused(*b));
++  // 6b. export start raises [5, 7): exactly the batches touching it in CF 0 are refused
++  CHECK(fire_pause(lo.data(), lo.size(), hi.data(), hi.size()) == 1);
++  CHECK(g_log.find("write fence [0000000500000000,0000000700000000) raised") != std::string::npos);
++  for (auto* b : fenced) CHECK(refused(*b));
++  for (auto* b : free_) CHECK(!refused(*b));
++  CHECK(fire_pause(nullptr, 0, nullptr, 0) == 1);   // OP_PAUSE (no range) changes nothing
++  CHECK(refused(in5));
++  // 6c. resume without a drop: kept for the grace period, then lapses (aborted move)
++  CHECK(fire_resume() == 1);
++  CHECK(refused(in5));
++  sleep_ms(400);
++  CHECK(!refused(in5));
++  // 6d. a completed move: drop -> permanent, survives resume + grace
++  CHECK(fire_pause(lo.data(), lo.size(), hi.data(), hi.size()) == 1);
++  CHECK(fire_resume() == 1);
++  CHECK(fire_own(lo.data(), lo.size(), hi.data(), hi.size(), 0) == 1);
++  CHECK(g_log.find("permanent: range dropped") != std::string::npos);
++  sleep_ms(400);
++  CHECK(refused(in5) && refused(dr_long) && !refused(out7));
++  CHECK(fire_resume() == 1);
++  CHECK(refused(in5));
++  // 6e. a drop without an export (the source learns it lost the range) also fences; owning a range lifts only it
++  const std::string lo2 = be64(9ull << 32), hi2 = be64(10ull << 32);
++  rocksdb::WriteBatch in9;
++  CHECK(in9.Put(ik(9, "k"), "v").ok());
++  CHECK(fire_own(lo2.data(), lo2.size(), hi2.data(), hi2.size(), 0) == 1);
++  CHECK(refused(in9) && refused(in5));
++  CHECK(fire_own(lo.data(), lo.size(), hi.data(), hi.size(), 1) == 1);
++  CHECK(g_log.find("lifted: range owned here") != std::string::npos);
++  CHECK(!refused(in5) && refused(in9));
++  CHECK(fire_own(lo2.data(), lo2.size(), hi2.data(), hi2.size(), 1) == 1);
++  CHECK(!refused(in9));
++  // 6f. raising a fence waits for the commits already inside the gate (they land before the export reads)
++  {
++    std::atomic<bool> inside{false};
++    std::thread t([&] {
++      myrocks::Rdb_migagent_commit_gate gate;   // a commit in progress
++      CHECK_T(!gate.refused(in5));
++      inside = true;
++      sleep_ms(300);
++    });
++    while (!inside) sleep_ms(1);
++    const int64_t t0 = now_ms();
++    CHECK(fire_pause(lo.data(), lo.size(), hi.data(), hi.size()) == 1);
++    const int64_t waited = now_ms() - t0;
++    t.join();
++    CHECK(waited >= 250);
++    CHECK(refused(in5));
++    CHECK(fire_own(lo.data(), lo.size(), hi.data(), hi.size(), 1) == 1);
++  }
++#if defined(__GLIBC__)
++  // 6g. writer preference: a commit that arrives while a raise waits goes after the raise and sees the fence
++  {
++    std::atomic<bool> inside{false};
++    std::thread holder([&] {
++      myrocks::Rdb_migagent_commit_gate gate;
++      inside = true;
++      sleep_ms(400);
++    });
++    while (!inside) sleep_ms(1);
++    std::thread raiser([&] { fire_pause(lo2.data(), lo2.size(), hi2.data(), hi2.size()); });
++    sleep_ms(100);   // the raiser is now queued behind the holder
++    const bool late_refused = refused(in9);   // blocks until the raise is done (glibc: writers first)
++    holder.join();
++    raiser.join();
++    CHECK(late_refused);
++    CHECK(fire_own(lo2.data(), lo2.size(), hi2.data(), hi2.size(), 1) == 1);
++  }
++#endif
++  // 6h. agent stopped: the gate is inert; a restart starts with no fence
++  CHECK(fire_own(lo.data(), lo.size(), hi.data(), hi.size(), 0) == 1);
++  CHECK(refused(in5));
++  CHECK(myrocks::rdb_migagent_active());   // drives the index-aligned SST partitioner
++  myrocks::rdb_migagent_stop();
++  CHECK(!myrocks::rdb_migagent_active());
++  CHECK(!refused(in5));
++  CHECK(myrocks::rdb_migagent_start(good));
++  CHECK(!refused(in5));
++  myrocks::rdb_migagent_stop();
++  if (g_thread_fail) { fprintf(stderr, "a CHECK_T failed in a thread\nlog so far:\n%s", g_log.c_str()); return 1; }
++
++  printf("rdb_migagent_test: PASS\n");
++  return 0;
++}
+diff --git a/storage/rocksdb/rdb_migagent_test.sh b/storage/rocksdb/rdb_migagent_test.sh
+new file mode 100644
+index 00000000000..965143f42f9
+--- /dev/null
++++ b/storage/rocksdb/rdb_migagent_test.sh
+@@ -0,0 +1,28 @@
++#!/usr/bin/env bash
++# [migagent 2026-10-20] Standalone smoke of the MyRocks migration-agent glue, no mysqld build needed:
++#   1. rdb_migagent.cc compiles alone against the fork's headers (no MySQL headers);
++#   2. a stub libmigagent.so (rdb_migagent_stub.cc) + rdb_migagent_test.cc exercise start / decision /
++#      stop / restart through dlopen exactly as ha_rocksdb.cc and Rdb_compact_filter use the glue, and
++#      [fence 2026-10-21] the commit gate through the hooks (needs the fork's librocksdb for WriteBatch).
++# Usage: bash rdb_migagent_test.sh <CaaS-LSM checkout>/include <dir holding the fork's librocksdb.so>
++#   e.g.: bash rdb_migagent_test.sh <engine>/include <engine build used by MyRocks>
++#   (a WITH_HDFS build needs libhdfs/libjvm at load: the script adds $HADOOP_HOME/lib/native and $JAVA_HOME/lib/server)
++set -euo pipefail
++INC=${1:?usage: $0 <rocksdb include dir> <librocksdb dir>}
++LIBDIR=${2:?usage: $0 <rocksdb include dir> <librocksdb dir>}
++DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
++OUT=${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/rdb_migagent_test.XXXXXX")}
++CXX=${CXX:-g++}
++echo "[1] standalone compile of rdb_migagent.cc"
++$CXX -std=c++17 -Wall -Wextra -fPIC -I"$INC" -c "$DIR/rdb_migagent.cc" -o "$OUT/rdb_migagent.o"
++echo "[2] stub libmigagent.so"
++$CXX -std=c++17 -Wall -fPIC -shared "$DIR/rdb_migagent_stub.cc" -o "$OUT/libmigagent_stub.so"
++echo "[3] test"
++HADOOP_HOME=${HADOOP_HOME:?set HADOOP_HOME}
++JAVA_HOME=${JAVA_HOME:?set JAVA_HOME}
++# rpath-link: the linker must resolve librocksdb's own NEEDED (libhdfs -> libjvm) of a WITH_HDFS build
++$CXX -std=c++17 -Wall -pthread -I"$INC" "$DIR/rdb_migagent_test.cc" "$OUT/rdb_migagent.o" -L"$LIBDIR" \
++  -Wl,-rpath,"$LIBDIR" -Wl,-rpath-link,"$HADOOP_HOME/lib/native:$JAVA_HOME/lib/server" -lrocksdb -ldl \
++  -o "$OUT/rdb_migagent_test"
++LD_LIBRARY_PATH="$HADOOP_HOME/lib/native:$JAVA_HOME/lib/server:$LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
++  "$OUT/rdb_migagent_test" "$OUT/libmigagent_stub.so"
+diff --git a/storage/rocksdb/rdb_sst_partitioner_factory.h b/storage/rocksdb/rdb_sst_partitioner_factory.h
+index 7e72d0982ce..ce47d52fbe0 100644
+--- a/storage/rocksdb/rdb_sst_partitioner_factory.h
++++ b/storage/rocksdb/rdb_sst_partitioner_factory.h
+@@ -19,6 +19,7 @@
+ #include <strings.h>
+ #include <algorithm>
+ #include <cassert>
++#include <cstring>
+ #include <map>
+ #include <memory>
+ #include <utility>
+@@ -27,6 +28,7 @@
+ 
+ #include "./rdb_cf_manager.h"
+ #include "./rdb_datadic.h"
++#include "./rdb_migagent.h"
+ 
+ namespace myrocks {
+ /**
+@@ -151,6 +153,33 @@ class Rdb_index_boundary_sst_partitioner : public rocksdb::SstPartitioner {
+  * creates sst partitioner used in compaction.
+  * see comments in Rdb_index_boundary_sst_partitioner.
+  */
++// [migagent 2026-10-21] Cuts a compaction output wherever the index id (the key's first INDEX_NUMBER_SIZE bytes) changes,
++// at every output level, so no L1+ file holds two indexes and therefore never two tenants (a tenant is a contiguous run
++// of index ids). Used while the migration agent runs: relink (OMG / lock-OMG) hands off whole L1+ files and aborts on a
++// file that straddles the moved range. RocksDB does not apply partitioners to flushes; the agent copy-extracts
++// straddling L0 files. Subsumes the bulk-load boundaries below (every index boundary is cut).
++class Rdb_index_change_sst_partitioner : public rocksdb::SstPartitioner {
++ public:
++  const char *Name() const override { return "Rdb_index_change_sst_partitioner"; }
++  rocksdb::PartitionerResult ShouldPartition(
++      const rocksdb::PartitionerRequest &request) override {
++    return same_index(*request.prev_user_key, *request.current_user_key)
++               ? rocksdb::PartitionerResult::kNotRequired
++               : rocksdb::PartitionerResult::kRequired;
++  }
++  bool CanDoTrivialMove(const rocksdb::Slice &smallest_user_key,
++                        const rocksdb::Slice &largest_user_key) override {
++    return same_index(smallest_user_key, largest_user_key);
++  }
++
++ private:
++  static bool same_index(const rocksdb::Slice &a, const rocksdb::Slice &b) {
++    const size_t n = Rdb_key_def::INDEX_NUMBER_SIZE;
++    const size_t la = std::min(a.size(), n), lb = std::min(b.size(), n);
++    return la == lb && memcmp(a.data(), b.data(), la) == 0;
++  }
++};
++
+ class Rdb_sst_partitioner_factory : public rocksdb::SstPartitionerFactory {
+   const rocksdb::Comparator *m_comparator;
+   const int m_num_levels;
+@@ -178,6 +207,13 @@ class Rdb_sst_partitioner_factory : public rocksdb::SstPartitionerFactory {
+ 
+   std::unique_ptr<rocksdb::SstPartitioner> CreatePartitioner(
+       const rocksdb::SstPartitioner::Context &context) const override {
++    // [migagent 2026-10-21/22] index-aligned outputs at every level (see above): always with
++    // rocksdb_index_aligned_sst, else while the agent runs (compactions that start before
++    // the agent does would otherwise span tenants and make relink abort)
++    if (rocksdb_index_aligned_sst || rdb_migagent_active()) {
++      return std::unique_ptr<rocksdb::SstPartitioner>(
++          new Rdb_index_change_sst_partitioner());
++    }
+     // we need special partitioner for Lmax.
+     // when rocksdb checks if SstPartitioner is used in a manual compaction,
+     // it passes -1 as output_level to indicate output_level is not yet known.

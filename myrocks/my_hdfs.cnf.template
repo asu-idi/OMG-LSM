@@ -1,0 +1,65 @@
+# mysqld + MyRocks on the OMG engine, with every RocksDB file on HDFS (the engine's default file system is HDFS:
+# CAAS_HDFS_URI). One copy per compute node; mysqld_hdfs.sh renders the @...@ fields. InnoDB keeps only the MySQL data
+# dictionary, on the local disk. Engine sizes follow the key-value cells: 8 GB block cache, 1 GB memtables, no WAL,
+# no compression (the engine is built without compression libraries).
+[client]
+socket=@ROOT@/run/mysqld.sock
+user=root
+
+[mysqld]
+basedir=@INSTALL@
+datadir=@ROOT@/data
+tmpdir=@TMPDIR@
+socket=@ROOT@/run/mysqld.sock
+pid-file=@ROOT@/run/mysqld.pid
+log-error=@ROOT@/log/error.log
+port=3399
+bind-address=@ADDR@
+mysqlx=OFF
+secure-file-priv=@ROOT@/load
+local-infile=0
+skip-log-bin
+skip-name-resolve
+performance-schema=OFF
+max_connections=512
+transaction-isolation=READ-COMMITTED
+# connection threads attach to the in-process JVM of libhdfs (deep HDFS client frames)
+thread_stack=8M
+innodb_buffer_pool_size=1G
+
+# per-session analytic buffers (hash join, sort, internal temp tables)
+join_buffer_size=64M
+sort_buffer_size=64M
+tmp_table_size=1G
+max_heap_table_size=1G
+temptable_max_ram=8G
+
+# MyRocks
+plugin-load-add=rocksdb=ha_rocksdb.so
+default-storage-engine=ROCKSDB
+rocksdb_datadir=/kg/sql@SHARD@
+rocksdb_wal_dir=/kg/sql@SHARD@
+# scan-resistant LRU (midpoint insertion): large tenants' scans cannot evict the small tenants' working sets
+rocksdb_cache_high_pri_pool_ratio=0.5
+rocksdb_block_cache_size=8G
+rocksdb_max_background_jobs=34
+rocksdb_max_row_locks=1073741824
+rocksdb_write_disable_wal=ON
+rocksdb_flush_log_at_trx_commit=0
+# no WAL write or sync at all (added by the patch); durability = memtable flush at a clean shutdown
+rocksdb_no_wal=1
+# every compaction output is cut at index-id (table) boundaries, so a tenant's files can be relinked alone
+rocksdb_index_aligned_sst=1
+rocksdb_use_direct_reads=OFF
+rocksdb_use_direct_io_for_flush_and_compaction=OFF
+rocksdb_allow_mmap_reads=OFF
+rocksdb_default_cf_options=write_buffer_size=1073741824;max_write_buffer_number=4;compression=kNoCompression;bottommost_compression=kNoCompression;level_compaction_dynamic_level_bytes=true;block_based_table_factory={cache_index_and_filter_blocks=1;filter_policy=bloomfilter:10:false}
+
+# in-process migration agent (harness/build/libmigagent.so = the shard server in library mode); port 0 = off.
+# The engine's register path refuses max_open_files=-1, hence the finite value.
+rocksdb_migagent_port=@MIGPORT@
+rocksdb_migagent_lib=@MIGLIB@
+rocksdb_migagent_addr=@ADDR@
+rocksdb_migagent_shard_id=@SHARD@
+rocksdb_migagent_log=@ROOT@/log/migagent_s@SHARD@.log
+rocksdb_max_open_files=8192

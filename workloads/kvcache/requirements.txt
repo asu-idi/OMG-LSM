@@ -1,0 +1,5 @@
+# converter runtime (python >= 3.9). Install into a venv on /data or /nvme of the server, never $HOME:
+#   python3 -m venv /data/<name>/venv_kvtrace && /data/<name>/venv_kvtrace/bin/pip install -r requirements.txt
+numpy>=1.24
+pyarrow>=12
+sentencepiece>=0.1.99
